@@ -1536,9 +1536,10 @@ class ContrastPlot(LayoutNode):
     """Effect sizes with confidence intervals for successive conditions.
 
     Reduces each run to its end-of-optimization value of `y`, then compares each
-    condition in `order` against the one before it. Every contrast is drawn as a
-    point (mean paired difference) with a 95% confidence interval, annotated with
-    its p-value and Holm-corrected significance. This is the companion to a
+    condition in `order` against the one before it, controlling for the settings
+    in `block_cols` (see compute_contrasts). Every contrast is drawn as a point
+    (the estimated effect) with a 95% confidence interval, annotated with its
+    p-value and Holm-corrected significance. This is the companion to a
     ProgressionPlot: the curves show the trajectories, this shows which gaps
     between them are real.
 
@@ -1547,12 +1548,12 @@ class ContrastPlot(LayoutNode):
         group: Column holding the condition (e.g. "optimizer")
         order: Conditions in order; each is compared against its predecessor
         x_progress: Column used to find each run's final row
-        block_cols: Settings held fixed across conditions, used to match runs
-            into pairs (e.g. optimizer LLM and hint type)
+        block_cols: Settings held fixed across conditions, controlled for with
+            fixed effects (e.g. optimizer LLM and hint type)
         short_labels: Optional map from condition value to a short y-axis label
         family_by: Column that splits the figure into panels. When set, p-values
             are Holm-corrected across all panels, not just this one.
-        show_points: Whether to overlay the individual paired differences
+        show_points: Whether to overlay each block's difference in means
         shared_xlim: Whether all panels share one x scale, so effect sizes can be
             compared across panels
         xlabel: Optional override for the x-axis label
@@ -3009,7 +3010,7 @@ def _draw_contrast_plot(
         group: Column the conditions came from (used for colors)
         short_labels: Map from condition value to a short y-axis label
         xlabel: Label for the x-axis
-        show_points: Whether to overlay the individual paired differences
+        show_points: Whether to overlay each block's difference in means
         xlim: Optional x-limits, e.g. to share one scale across panels
         title: Optional title
         scale: Scale factor for fonts and line widths
@@ -3104,7 +3105,7 @@ def _print_contrast_table(contrasts: pd.DataFrame, family_by: str = None) -> Non
     print("\nContrasts (end-of-optimization values, successive conditions):")
     header = (
         f"  {'setting':<22}{'contrast':<34}{'n':>4}{'Δ mean':>9}"
-        f"{'95% CI':>18}{'p (paired)':>12}{'p (Holm)':>10}{'p (Welch)':>11}"
+        f"{'95% CI':>18}{'p':>10}{'p (Holm)':>10}"
     )
     print(header)
     print("  " + "-" * (len(header) - 2))
@@ -3115,11 +3116,11 @@ def _print_contrast_table(contrasts: pd.DataFrame, family_by: str = None) -> Non
         ci = f"[{row['ci_low']:+.3f}, {row['ci_high']:+.3f}]"
         print(
             f"  {family:<22}{contrast[:33]:<34}{row['n']:>4}{row['mean_diff']:>+9.3f}"
-            f"{ci:>18}{row['p']:>12.4f}{row['p_holm']:>10.4f}{row['p_welch']:>11.4f}"
+            f"{ci:>18}{row['p']:>10.4f}{row['p_holm']:>10.4f}"
         )
     print(
-        "  Paired t-test over runs matched within (optimizer LLM × hint type) blocks; "
-        "Holm correction across all contrasts above.\n"
+        "  n = runs in both conditions. Regression with (optimizer LLM × hint type) "
+        "fixed effects; Holm correction across all contrasts above.\n"
     )
 
 
@@ -3129,31 +3130,7 @@ def _final_row_per_run(df: pd.DataFrame, x: str) -> pd.DataFrame:
     return df.loc[idx]
 
 
-def _block_keyed_values(
-    finals: pd.DataFrame, y: str, block_cols: tuple[str, ...]
-) -> pd.Series:
-    """Index a condition's per-run values by (block..., replicate) for pairing.
-
-    Runs are matched across conditions within a block of experimental settings
-    that is held fixed across conditions (e.g. optimizer LLM and hint type).
-    Within a block, replicates are matched by their order, which is arbitrary but
-    chosen independently of the outcomes.
-    """
-    present = [c for c in block_cols if c in finals.columns]
-    sub = finals.sort_values(["experiment_path", "run_index"]).copy()
-    for col in present:
-        # NaN keys never compare equal, which would silently drop pairs
-        sub[col] = sub[col].astype(object).where(sub[col].notna(), "__na__").astype(str)
-    if present:
-        sub["_replicate"] = sub.groupby(present, dropna=False).cumcount()
-        key = present + ["_replicate"]
-    else:
-        sub["_replicate"] = range(len(sub))
-        key = ["_replicate"]
-    return sub.set_index(key)[y]
-
-
-def _paired_contrast(
+def _block_contrast(
     finals: pd.DataFrame,
     group: str,
     baseline: str,
@@ -3162,71 +3139,62 @@ def _paired_contrast(
     block_cols: tuple[str, ...],
     alpha: float = 0.05,
 ) -> dict:
-    """Compare two conditions' end-of-run values with a paired t-test.
+    """Estimate a treatment's effect on end-of-run values, controlling for blocks.
 
-    Falls back to Welch's unpaired t-test when runs cannot be matched into pairs.
+    Fits y ~ treatment + block by least squares, where a block is one combination
+    of the settings held fixed across conditions (e.g. optimizer LLM and hint
+    type). The effect is a weighted average of within-block differences in means,
+    so it compares runs only against runs from the same block, but unlike a paired
+    test it needs no one-to-one matching of runs (e.g. by seed). Blocks present in
+    only one condition carry no information about the effect and drop out.
 
     Returns:
-        Dict with n, mean_diff, ci_low, ci_high, p, p_welch, and method.
+        Dict with n, mean_diff, ci_low, ci_high, p, and diffs (each block's
+        difference in means, for plotting).
     """
     from scipy import stats  # imported lazily so plots.py works without scipy
 
-    values_a = finals[finals[group] == baseline][y].dropna().values
-    values_b = finals[finals[group] == treatment][y].dropna().values
+    sub = finals[finals[group].isin([baseline, treatment])].dropna(subset=[y]).copy()
+    present = [c for c in block_cols if c in sub.columns]
+    for col in present:
+        # NaN keys never compare equal, which would silently split blocks
+        sub[col] = sub[col].astype(object).where(sub[col].notna(), "__na__").astype(str)
+    sub["_block"] = sub[present].agg("|".join, axis=1) if present else ""
+    sub["_treated"] = (sub[group] == treatment).astype(float)
 
-    welch_p = (
-        float(stats.ttest_ind(values_b, values_a, equal_var=False).pvalue)
-        if len(values_a) > 1 and len(values_b) > 1
-        else float("nan")
-    )
+    # Within-block demeaning absorbs the block fixed effects
+    y_dm = sub[y] - sub.groupby("_block")[y].transform("mean")
+    x_dm = sub["_treated"] - sub.groupby("_block")["_treated"].transform("mean")
+    sxx = float((x_dm**2).sum())
+    n_blocks = sub["_block"].nunique()
+    dof = len(sub) - n_blocks - 1
 
-    keyed_a = _block_keyed_values(finals[finals[group] == baseline], y, block_cols)
-    keyed_b = _block_keyed_values(finals[finals[group] == treatment], y, block_cols)
-    joined = pd.concat(
-        [keyed_a.rename("a"), keyed_b.rename("b")], axis=1, join="inner"
-    ).dropna()
-    diffs = (joined["b"] - joined["a"]).values
-
-    if len(diffs) >= 2:
-        n = len(diffs)
-        mean_diff = float(np.mean(diffs))
-        sem = float(np.std(diffs, ddof=1) / np.sqrt(n))
-        p = float(stats.ttest_rel(joined["b"], joined["a"]).pvalue)
-        crit = float(stats.t.ppf(1 - alpha / 2, n - 1)) if sem > 0 else 0.0
-        method = "paired t-test"
-    elif len(values_a) > 1 and len(values_b) > 1:
-        n = min(len(values_a), len(values_b))
-        mean_diff = float(np.mean(values_b) - np.mean(values_a))
-        sem = float(
-            np.sqrt(
-                np.var(values_a, ddof=1) / len(values_a)
-                + np.var(values_b, ddof=1) / len(values_b)
-            )
-        )
-        p = welch_p
-        crit = 1.96
-        method = "Welch t-test"
-    else:
+    if sxx == 0 or dof < 1:
         return {
             "n": 0,
             "mean_diff": float("nan"),
             "ci_low": float("nan"),
             "ci_high": float("nan"),
             "p": float("nan"),
-            "p_welch": welch_p,
             "diffs": np.array([]),
-            "method": "insufficient data",
         }
 
+    beta = float((x_dm * y_dm).sum() / sxx)
+    resid = y_dm - beta * x_dm
+    se = float(np.sqrt((resid**2).sum() / dof / sxx))
+    p = float(2 * stats.t.sf(abs(beta / se), dof)) if se > 0 else 0.0
+    crit = float(stats.t.ppf(1 - alpha / 2, dof))
+
+    block_means = sub.groupby(["_block", "_treated"])[y].mean().unstack()
+    diffs = (block_means.get(1.0) - block_means.get(0.0)).dropna().values
+
     return {
-        "n": n,
-        "mean_diff": mean_diff,
-        "ci_low": mean_diff - crit * sem,
-        "ci_high": mean_diff + crit * sem,
+        "n": int((x_dm != 0).sum()),
+        "mean_diff": beta,
+        "ci_low": beta - crit * se,
+        "ci_high": beta + crit * se,
         "p": p,
-        "p_welch": welch_p,
-        "diffs": diffs if method == "paired t-test" else np.array([]),
-        "method": method,
+        "diffs": diffs,
     }
 
 
@@ -3275,9 +3243,10 @@ def compute_contrasts(
     """Compare each condition against the previous one in `order`, per family.
 
     Each run is reduced to its end-of-optimization value (largest x_progress),
-    then successive conditions are compared with a paired t-test over matched
-    runs. P-values are Holm-corrected across the whole family of contrasts
-    (all conditions × all values of family_by).
+    then each pair of successive conditions is compared with a regression that
+    has fixed effects for the settings in block_cols (see _block_contrast).
+    P-values are Holm-corrected across the whole family of contrasts (all
+    conditions × all values of family_by).
 
     Returns:
         DataFrame with one row per contrast, sorted by family then order.
@@ -3293,7 +3262,7 @@ def compute_contrasts(
         family_df = df if family is None else df[df[family_by] == family]
         finals = _final_row_per_run(family_df, x_progress)
         for baseline, treatment in zip(order, order[1:]):
-            result = _paired_contrast(
+            result = _block_contrast(
                 finals, group, baseline, treatment, y, block_cols
             )
             rows.append({"family": family, "baseline": baseline, "treatment": treatment, **result})
