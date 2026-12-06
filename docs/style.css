@@ -57,7 +57,8 @@ main > section, main > article { max-width: var(--text-w); margin: 0 auto; paddi
 .authors { font-size: 19px; margin: 0; }
 .authors a { color: var(--fg); border-bottom: 1px solid var(--rule); }
 .authors a:hover { text-decoration: none; border-bottom-color: var(--accent); }
-.affils { color: var(--muted); margin: 4px 0 24px; font-size: 15px; }
+.affils { color: var(--muted); margin: 4px 0 10px; font-size: 15px; }
+.venue { font-weight: 600; margin: 0 0 24px; font-size: 16px; }
 .links { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }
 .btn {
   display: inline-block;
